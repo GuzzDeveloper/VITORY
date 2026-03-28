@@ -174,17 +174,19 @@ flowchart TD
     D -->|No| E[Mostrar errores]
     E --> C
     
-    D -->|Sí| F{¿Email único?}
-    
-    F -->|No| G[Error: email ya registrado]
-    G --> H[Sugerir recuperar contraseña]
-    H --> C
-    
-    F -->|Sí| I[Crear cuenta pendiente]
-    I --> J[Hashear contraseña]
-    J --> K[Generar token verificación]
-    K --> L[Enviar email verificación]
+    D -->|Sí| I[Hashear contraseña — timing-safe]
+    I --> F{¿Email en BD?}
+
+    F -->|Sí, cuenta activa| GA[Enviar email alerta al dueño]
+    F -->|Sí, cuenta pendiente| GB[Reenviar email verificación]
+    F -->|No| I2[Crear cuenta pendiente]
+    I2 --> J[Generar token verificación]
+    J --> L[Enviar email verificación]
+
+    GA --> M[Mostrar: revisa tu correo]
+    GB --> M
     L --> M[Mostrar: revisa tu correo]
+
     M --> N{¿Usuario verifica?}
     
     N -->|No, expira| O[Eliminar cuenta pendiente]
@@ -228,10 +230,8 @@ sequenceDiagram
         W->>V: Validar nombre
         V-->>W: ✓ Válido
         U->>W: Ingresa email
-        W->>API: GET /validar-email?email=x
-        API->>DB: SELECT WHERE email = ?
-        DB-->>API: No existe
-        API-->>W: ✓ Disponible
+        W->>V: Validar formato RFC 5322 (local)
+        V-->>W: ✓ Formato válido
         U->>W: Ingresa contraseña
         W->>V: Validar fortaleza
         V-->>W: ✓ Fuerte
@@ -243,7 +243,7 @@ sequenceDiagram
         W->>API: POST /auth/registro
         API->>V: Validar todos los campos
         V-->>API: ✓ Válidos
-        API->>CRYPTO: bcrypt(password, 12)
+        API->>CRYPTO: argon2id(password)
         CRYPTO-->>API: hash
         API->>CRYPTO: generateToken(32)
         CRYPTO-->>API: token
@@ -260,7 +260,8 @@ sequenceDiagram
         
         Note over U: Usuario revisa email
         U->>W: Click link verificación
-        W->>API: GET /auth/verificar/:token
+        Note over W: Página web intermedia extrae token del query param
+        W->>API: POST /api/v1/auth/verify {token}
         API->>DB: SELECT WHERE token = ?
         DB-->>API: Jugador encontrado
         API->>DB: UPDATE estado = ACTIVO
@@ -337,7 +338,7 @@ flowchart TB
     end
 
     subgraph SECURITY["🔒 SEGURIDAD"]
-        S1[BCrypt]
+        S1[Argon2id]
         S2[JWT]
         S3[Token Generator]
     end
@@ -386,7 +387,7 @@ flowchart TB
 | Campo                | Tipo      | Generación | Descripción            |
 | -------------------- | --------- | ---------- | ---------------------- |
 | `id`                 | UUID      | Auto       | Identificador único    |
-| `password_hash`      | string    | BCrypt     | Hash de contraseña     |
+| `password_hash`      | string    | Argon2id   | Hash de contraseña     |
 | `token_verificacion` | string    | Random     | Token de 32 bytes      |
 | `token_expiracion`   | datetime  | +24h       | Fecha límite del token |
 | `estado`             | enum      | Default    | PENDIENTE_VERIFICACION |
@@ -422,13 +423,20 @@ enum Genero {
 | `nombre`           | Formato    | `^[a-zA-ZáéíóúÁÉÍÓÚñÑ\s]{2,50}$` | "Solo letras y espacios"       |
 | `nombre`           | Longitud   | 2-50 caracteres                  | "Entre 2 y 50 caracteres"      |
 | `email`            | Formato    | RFC 5322                         | "Email inválido"               |
-| `email`            | Único      | DB query                         | "Email ya registrado"          |
+| `email`            | Único      | DB query (interno, anti-enumeración) | Respuesta uniforme: "Revisa tu correo" |
 | `email`            | Dominio    | MX lookup                        | "Dominio no válido"            |
 | `password`         | Longitud   | ≥ 8 caracteres                   | "Mínimo 8 caracteres"          |
-| `password`         | Mayúscula  | `[A-Z]`                          | "Incluye una mayúscula"        |
-| `password`         | Minúscula  | `[a-z]`                          | "Incluye una minúscula"        |
-| `password`         | Número     | `[0-9]`                          | "Incluye un número"            |
-| `password`         | Especial   | `[!@#$%^&*]`                     | "Incluye un símbolo"           |
+| `password`         | Blocklist  | NIST SP 800-63B (top 10K comunes) | "Esta contraseña es muy común. Elige una más segura" |
+
+> **Decisión: Política NIST SP 800-63B — sin complejidad forzada (mayúscula/número/símbolo)**
+>
+> Se eliminan las reglas de complejidad forzada (mayúscula, minúscula, número, símbolo) siguiendo la guía NIST SP 800-63B (2024). Razones:
+> 1. **Falsa seguridad**: `Password1!` cumple todas las reglas pero es de las primeras que prueba un atacante. Las reglas de complejidad generan patrones predecibles (`A→@`, `o→0`, símbolo al final).
+> 2. **Penaliza buenas contraseñas**: `mi perro se llama pancho` es extremadamente difícil de adivinar pero falla por no tener mayúscula, número ni símbolo.
+> 3. **La blocklist atrapa lo importante**: verificar contra las 10K contraseñas más filtradas bloquea lo que realmente usan los atacantes, sin frustrar al usuario.
+> 4. **UX**: Un solo requisito claro ("mínimo 8 caracteres") reduce fricción en el registro. La barra de fortaleza visual (longitud/entropía en MVP, zxcvbn en V2) orienta sin obligar.
+>
+> Referencias: [NIST SP 800-63B §5.1.1.2](https://pages.nist.gov/800-63-4/sp800-63b.html), [OWASP Authentication Cheat Sheet 2024](https://cheatsheetseries.owasp.org/cheatsheets/Authentication_Cheat_Sheet.html).
 | `password_confirm` | Coincide   | == password                      | "Las contraseñas no coinciden" |
 | `fecha_nacimiento` | Rango      | 8-80 años                        | "Edad no válida"               |
 | `telefono`         | Formato    | `^\d{10,15}$`                    | "Teléfono inválido"            |
@@ -445,10 +453,9 @@ flowchart TD
     end
 
     subgraph SERVIDOR["⚙️ Validación Servidor"]
-        S1{¿Email único?}
-        S2{¿Dominio existe?}
         S3{¿Edad válida?}
         S4{¿No es bot?}
+        S5{¿Email en BD?}
     end
 
     INPUT[Datos entrada] --> C1
@@ -458,16 +465,18 @@ flowchart TD
     C2 -->|Sí| C3
     C3 -->|No| E3[Passwords diferentes]
     C3 -->|Sí| ENVIAR[Enviar al servidor]
-    
-    ENVIAR --> S1
-    S1 -->|No| E4[Email duplicado]
-    S1 -->|Sí| S2
-    S2 -->|No| E5[Dominio inválido]
-    S2 -->|Sí| S3
+
+    ENVIAR --> S3
     S3 -->|No| E6[Edad inválida]
     S3 -->|Sí| S4
     S4 -->|No| E7[Bloqueado bot]
-    S4 -->|Sí| OK[✅ Crear cuenta]
+    S4 -->|Sí| S5
+    S5 -->|No| OK[✅ Crear cuenta + enviar verificación]
+    S5 -->|Sí, activa| ALERTA[Enviar email alerta al dueño]
+    S5 -->|Sí, pendiente| REENVIAR[Reenviar verificación]
+    ALERTA --> UNIFORME[Respuesta uniforme: Revisa tu correo]
+    REENVIAR --> UNIFORME
+    OK --> UNIFORME
 
     style OK fill:#4CAF50,color:#fff
 ```
@@ -479,8 +488,9 @@ flowchart TD
 | VS-01 | Sanitización      | escape HTML/SQL   | Prevenir XSS/SQLi   |
 | VS-02 | Rate limiting     | 5 intentos/IP/min | Anti-fuerza bruta   |
 | VS-03 | CAPTCHA           | reCAPTCHA v3      | Anti-bot            |
-| VS-04 | Password strength | zxcvbn score ≥ 3  | Contraseñas seguras |
-| VS-05 | Email disposable  | Lista negra       | Emails reales       |
+| VS-04 | Password blocklist | NIST SP 800-63B (top 10K) — backend | Rechazar contraseñas comunes |
+| VS-04b | Password fortaleza visual | Barra basada en longitud/entropía (MVP). zxcvbn en frontend (V2) | Orientar al usuario sin forzar complejidad |
+| VS-05 | Email disposable  | Lista negra (diferido a V2, ver DP-003) | Emails reales       |
 
 ---
 
@@ -518,7 +528,7 @@ flowchart TD
 
 | ID      | Requerimiento   | Especificación            | Prioridad |
 | ------- | --------------- | ------------------------- | --------- |
-| RNF-S01 | Hashing         | BCrypt con cost factor 12 | Alta      |
+| RNF-S01 | Hashing         | Argon2id (19 MiB memoria, 2 iteraciones, 1 hilo) | Alta      |
 | RNF-S02 | Token aleatorio | crypto.randomBytes(32)    | Alta      |
 | RNF-S03 | HTTPS           | TLS 1.3 obligatorio       | Alta      |
 | RNF-S04 | Rate limiting   | 5 req/min por IP          | Alta      |
@@ -571,7 +581,7 @@ flowchart TD
 │  │ ┌─────────────────────────────────────────────────────────────┐ │   │
 │  │ │ ejemplo@correo.com                                     ✓    │ │   │
 │  │ └─────────────────────────────────────────────────────────────┘ │   │
-│  │ ✓ Email disponible                                              │   │
+│  │ ✓ Formato válido                                                 │   │
 │  └─────────────────────────────────────────────────────────────────┘   │
 │                                                                          │
 │  ┌──────────────────────────┐  ┌──────────────────────────┐            │
@@ -603,7 +613,7 @@ flowchart TD
 │  │ │ ••••••••••••                                            👁  │ │   │
 │  │ └─────────────────────────────────────────────────────────────┘ │   │
 │  │ Fortaleza: [████████████░░░░░░░░] Fuerte                       │   │
-│  │ ✓ 8+ caracteres  ✓ Mayúscula  ✓ Número  ✓ Símbolo             │   │
+│  │ ✓ 8+ caracteres                                                │   │
 │  └─────────────────────────────────────────────────────────────────┘   │
 │                                                                          │
 │  ┌─────────────────────────────────────────────────────────────────┐   │
@@ -686,7 +696,7 @@ flowchart TD
 │            └───────────────────────────────────┘                        │
 │                                                                          │
 │  O copia y pega este enlace en tu navegador:                           │
-│  https://gestdeport.com/verificar/abc123xyz789token...                 │
+│  https://vitory.app/verify?token=abc123xyz789token...                  │
 │                                                                          │
 │  ⚠️ Este enlace expira en 24 horas.                                    │
 │                                                                          │
@@ -739,12 +749,13 @@ Feature: RF-001 Registro de Jugadores
 ### 11.2 Criterios de Validación
 
 ```gherkin
-  @validacion @email
-  Scenario: Rechazo por email duplicado
-    Given que existe usuario con email "existente@ejemplo.com"
+  @validacion @email @anti-enumeracion
+  Scenario: Registro con email ya existente — respuesta uniforme
+    Given que existe usuario activo con email "existente@ejemplo.com"
     When intento registrarme con email "existente@ejemplo.com"
-    Then veo error "Este email ya está registrado"
-    And veo opción "¿Olvidaste tu contraseña?"
+    Then veo el mismo mensaje "Revisa tu correo para verificar tu cuenta"
+    And el sistema NO revela que el email ya está registrado
+    And el sistema envía un email de alerta al dueño de la cuenta
     And no se crea nueva cuenta
 
   @validacion @password
@@ -756,9 +767,9 @@ Feature: RF-001 Registro de Jugadores
     Examples:
       | password | mensaje | nivel |
       | abc | Mínimo 8 caracteres | Débil |
-      | abcd1234 | Incluye una mayúscula | Débil |
-      | Abcd1234 | Incluye un símbolo | Media |
-      | Abcd1234! | Contraseña segura | Fuerte |
+      | password123 | Esta contraseña es muy común. Elige una más segura | Débil |
+      | solopalabras | — | Media |
+      | mi frase larga y segura | — | Fuerte |
 ```
 
 ### 11.3 Criterios de Seguridad
@@ -788,10 +799,21 @@ Feature: RF-001 Registro de Jugadores
 
 | Método | Endpoint                             | Descripción              | Auth  |
 | ------ | ------------------------------------ | ------------------------ | :---: |
-| POST   | `/api/v1/auth/registro`              | Crear cuenta             |   ❌   |
-| GET    | `/api/v1/auth/validar-email`         | Verificar disponibilidad |   ❌   |
-| GET    | `/api/v1/auth/verificar/:token`      | Verificar email          |   ❌   |
-| POST   | `/api/v1/auth/reenviar-verificacion` | Reenviar email           |   ❌   |
+| POST   | `/api/v1/auth/register`              | Crear cuenta (respuesta uniforme anti-enumeración) |   ❌   |
+| POST   | `/api/v1/auth/verify`                | Verificar email (token en body, no en URL) |   ❌   |
+| POST   | `/api/v1/auth/resend-verification`   | Reenviar email de verificación |   ❌   |
+
+> **ELIMINADO:** `GET /api/v1/auth/validar-email` — Eliminado por seguridad (anti-enumeración). Permitía descubrir qué emails están registrados. La validación de formato se hace localmente en el cliente (RFC 5322).
+
+> **Decisión: Verificación via POST en vez de GET**
+>
+> El endpoint de verificación de email usa `POST /verify` con el token en el body, en lugar del anterior `GET /verificar/:token`. Razones:
+> 1. **Filtración en logs**: Los tokens en URLs quedan registrados en logs de servidor, proxies reversos (Nginx, Cloudflare) y herramientas de monitoreo. Cualquier persona con acceso a logs podría activar cuentas ajenas.
+> 2. **Header Referer**: Si el usuario navega a otro sitio después de verificar, el navegador envía la URL anterior (con el token) en el header `Referer`, exponiendo el token a terceros.
+> 3. **Historial del navegador**: El token queda guardado en el historial, accesible a cualquier persona con acceso al dispositivo.
+> 4. **Costo mínimo**: El link del email abre una página web intermedia (HTML estático + JS) que extrae el token del query param y lo envía via POST al backend. La implementación es trivial.
+>
+> Flujo: Email → link `https://vitory.app/verify?token=abc` → página intermedia → `POST /api/v1/auth/verify { "token": "abc" }` → respuesta.
 
 ### 12.2 Request/Response
 
@@ -812,29 +834,24 @@ Feature: RF-001 Registro de Jugadores
 }
 ```
 
-**Response 201:**
+**Response 200 OK (siempre la misma — anti-enumeración):**
 ```json
 {
-  "success": true,
-  "message": "Cuenta creada. Revisa tu correo para verificar.",
-  "data": {
-    "id": "550e8400-e29b-41d4-a716-446655440000",
-    "email": "juan@ejemplo.com",
-    "estado": "PENDIENTE_VERIFICACION"
-  }
+  "message": "Revisa tu correo para verificar tu cuenta"
 }
 ```
 
-**Response 400:**
+> **IMPORTANTE (anti-enumeración):** La respuesta es idéntica sin importar si el email es nuevo, ya existe activo, o tiene registro pendiente. Esto previene enumeración de usuarios. El backend internamente:
+> - Email nuevo → crea cuenta + envía email de verificación
+> - Email con cuenta activa → envía email de alerta al dueño ("alguien intentó registrarse con tu email")
+> - Email con cuenta pendiente → reenvía email de verificación
+
+**Response 422 (solo errores que NO filtran información de email):**
 ```json
 {
-  "success": false,
   "error": {
-    "code": "VALIDATION_ERROR",
-    "message": "Errores de validación",
-    "details": [
-      { "field": "email", "message": "Email ya registrado" }
-    ]
+    "code": "BUSINESS_RULE_VIOLATION",
+    "message": "Debes tener entre 8 y 80 años para registrarte"
   }
 }
 ```
@@ -890,7 +907,7 @@ CREATE TRIGGER tr_jugadores_updated_at
 
 ```typescript
 // services/auth.service.ts
-import bcrypt from 'bcrypt';
+import argon2 from 'argon2';
 import crypto from 'crypto';
 import { db } from '../db';
 import { emailService } from './email.service';
@@ -907,23 +924,37 @@ interface RegistroDTO {
 }
 
 export class AuthService {
-  private readonly SALT_ROUNDS = 12;
   private readonly TOKEN_BYTES = 32;
   private readonly TOKEN_EXPIRY_HOURS = 24;
 
   async registrar(data: RegistroDTO): Promise<{ id: string; email: string }> {
-    // 1. Verificar email único
-    const existente = await db.query(
-      'SELECT id FROM jugadores WHERE email = $1',
-      [data.email.toLowerCase()]
-    );
-    
-    if (existente.rows.length > 0) {
-      throw new ValidationError('email', 'Email ya registrado');
-    }
+    // 1. Hashear contraseña ANTES de verificar email (timing-safe, anti-enumeración)
+    const passwordHash = await argon2.hash(data.password, {
+      type: argon2.argon2id,
+      memoryCost: 19456,  // 19 MiB
+      timeCost: 2,
+      parallelism: 1,
+    });
 
-    // 2. Hashear contraseña
-    const passwordHash = await bcrypt.hash(data.password, this.SALT_ROUNDS);
+    // 2. Verificar email existente — respuesta UNIFORME (anti-enumeración)
+    const email = data.email.toLowerCase();
+    const existente = await db.query(
+      'SELECT id, estado, nombre FROM jugadores WHERE email = $1',
+      [email]
+    );
+
+    if (existente.rows.length > 0) {
+      const user = existente.rows[0];
+      if (user.estado === 'PENDIENTE_VERIFICACION') {
+        // Reenviar verificación silenciosamente
+        await this.reenviarVerificacionInterna(user);
+      } else {
+        // Cuenta activa: enviar email de alerta al dueño
+        await emailService.sendRegistrationAlert(email, user.nombre);
+      }
+      // MISMA respuesta que registro exitoso
+      return { message: 'Revisa tu correo para verificar tu cuenta' };
+    }
 
     // 3. Generar token de verificación
     const token = crypto.randomBytes(this.TOKEN_BYTES).toString('hex');
@@ -931,14 +962,13 @@ export class AuthService {
     tokenExpiracion.setHours(tokenExpiracion.getHours() + this.TOKEN_EXPIRY_HOURS);
 
     // 4. Insertar jugador
-    const result = await db.query(`
+    await db.query(`
       INSERT INTO jugadores (
         email, password_hash, nombre, apellido_paterno, apellido_materno,
         fecha_nacimiento, genero, telefono, token_verificacion, token_expiracion
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-      RETURNING id, email
     `, [
-      data.email.toLowerCase(),
+      email,
       passwordHash,
       data.nombre,
       data.apellido_paterno,
@@ -951,13 +981,10 @@ export class AuthService {
     ]);
 
     // 5. Enviar email de verificación
-    await emailService.sendVerificationEmail(
-      data.email,
-      data.nombre,
-      token
-    );
+    await emailService.sendVerificationEmail(email, data.nombre, token);
 
-    return result.rows[0];
+    // 6. MISMA respuesta uniforme
+    return { message: 'Revisa tu correo para verificar tu cuenta' };
   }
 
   async verificarEmail(token: string): Promise<void> {
@@ -993,7 +1020,7 @@ export class AuthService {
 | ID     | Caso de Prueba   | Entrada                 | Resultado Esperado           |
 | ------ | ---------------- | ----------------------- | ---------------------------- |
 | TC-001 | Registro exitoso | Datos válidos completos | Cuenta creada, email enviado |
-| TC-002 | Email duplicado  | Email existente         | Error "Email ya registrado"  |
+| TC-002 | Email duplicado (anti-enum)  | Email existente  | 200 "Revisa tu correo" (respuesta uniforme) |
 | TC-003 | Password débil   | "abc123"                | Error de validación          |
 | TC-004 | Campos vacíos    | Formulario vacío        | Errores en campos requeridos |
 | TC-005 | Edad inválida    | Nacimiento hoy          | Error "Edad no válida"       |
@@ -1037,8 +1064,8 @@ export class AuthService {
 | RF                      | CU        | RN           | Pruebas        | API                |
 | ----------------------- | --------- | ------------ | -------------- | ------------------ |
 | RF-001.1 (Formulario)   | CU-001.3  | RN-001-08    | TC-001,004     | POST /registro     |
-| RF-001.2 (Validación)   | CU-001.4  | RN-001-01,05 | TC-002,003     | GET /validar-email |
-| RF-001.3 (Verificación) | CU-001.8  | RN-001-04    | TC-006,007,008 | GET /verificar     |
+| RF-001.2 (Validación)   | CU-001.4  | RN-001-01,05 | TC-002,003     | POST /register (anti-enum) |
+| RF-001.3 (Verificación) | CU-001.8  | RN-001-04    | TC-006,007,008 | POST /verify     |
 | RF-001.4 (Seguridad)    | CU-001.11 | RN-001-05    | TS-001,002,003 | -                  |
 
 ### 14.3 Dependencias

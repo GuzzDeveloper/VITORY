@@ -31,7 +31,7 @@ Este documento consolida todas las reglas de negocio del sistema de gestión de 
 | ID | Regla | Prioridad |
 |----|-------|-----------|
 | RN-001-01 | El email debe ser único en el sistema | Alta |
-| RN-001-02 | La edad mínima para registrarse es 6 años | Alta |
+| RN-001-02 | La edad mínima para registrarse es 8 años (alineado con categoría Infantil 8-12, RN-CAT-04) | Alta |
 | RN-001-03 | El jugador debe verificar su email para activar la cuenta | Alta |
 | RN-001-04 | Un jugador solo puede tener una cuenta activa | Alta |
 | RN-001-05 | El peso es obligatorio para inscribirse en categorías +90kg | Media |

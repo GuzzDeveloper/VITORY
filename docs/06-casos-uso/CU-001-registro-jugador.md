@@ -233,18 +233,24 @@ sequenceDiagram
     end
 
     rect rgb(240, 255, 240)
-        Note over W,DB: Fase 3: Verificación de Unicidad
+        Note over W,DB: Fase 3: Registro (anti-enumeración)
         U->>W: Completa formulario
-        W->>API: POST /api/v1/jugadores/registro
+        W->>API: POST /api/v1/auth/register
+        API->>API: Hashear password (timing-safe)
         API->>DB: SELECT * WHERE email = ?
-        alt Email existe
-            DB-->>API: Usuario encontrado
-            API-->>W: 409 Conflict
-            W-->>U: Error: "Email ya registrado"
-        else Email disponible
+        alt Email nuevo
             DB-->>API: No encontrado
-            API->>API: Continuar proceso
+            API->>API: Crear cuenta + generar token
+        else Email existe (activo)
+            DB-->>API: Usuario activo
+            API->>E: Enviar email alerta al dueño
+        else Email existe (pendiente)
+            DB-->>API: Usuario pendiente
+            API->>E: Reenviar verificación
         end
+        Note over API,W: Respuesta SIEMPRE igual (anti-enumeración)
+        API-->>W: 200 OK
+        W-->>U: "Revisa tu correo para verificar tu cuenta"
     end
 
     rect rgb(255, 240, 245)
@@ -268,8 +274,9 @@ sequenceDiagram
 
     rect rgb(255, 255, 240)
         Note over U,DB: Fase 6: Verificación de Cuenta
-        U->>W: Click en link de verificación
-        W->>API: GET /api/v1/verificar/{token}
+        U->>W: Click link verificación
+        Note over W: Página intermedia extrae token y envía via POST
+        W->>API: POST /api/v1/auth/verify {token en body}
         API->>DB: SELECT * WHERE token = ?
         alt Token válido y no expirado
             API->>DB: UPDATE estado = ACTIVO
@@ -295,14 +302,7 @@ flowchart TD
     D -->|No| E[Mostrar errores]
     E --> C
     
-    D -->|Sí| F{¿Email único?}
-    
-    F -->|No| G[Error: Email registrado]
-    G --> H{¿Recuperar cuenta?}
-    H -->|Sí| I[Ir a recuperación]
-    H -->|No| C
-    
-    F -->|Sí| J{¿Edad >= 6?}
+    D -->|Sí| J{¿Edad >= 8?}
     
     J -->|No| K[Error: Edad mínima]
     K --> C
@@ -312,23 +312,21 @@ flowchart TD
     L -->|No| M[Solicitar aceptación]
     M --> C
     
-    L -->|Sí| N[Hashear contraseña]
-    N --> O[Generar token verificación]
-    O --> P[Crear cuenta PENDIENTE]
+    L -->|Sí| N[Hashear contraseña — timing-safe]
+    N --> F{¿Email en BD?}
+
+    F -->|No| P[Crear cuenta PENDIENTE + token]
     P --> Q[Enviar email verificación]
-    Q --> R{¿Email enviado?}
-    
-    R -->|No| S[Reintentar envío]
-    S --> Q
-    
-    R -->|Sí| T[Mostrar confirmación]
-    T --> U([🏁 FIN - Cuenta Pendiente])
-    
-    I --> V([🔄 Flujo Recuperación])
+    F -->|Sí, activa| GA[Enviar email alerta al dueño]
+    F -->|Sí, pendiente| GB[Reenviar verificación]
+
+    Q --> T[Mostrar: Revisa tu correo]
+    GA --> T
+    GB --> T
+    T --> U([🏁 FIN - Respuesta uniforme])
 
     style START fill:#4CAF50,color:#fff
     style U fill:#2196F3,color:#fff
-    style V fill:#FF9800,color:#fff
 ```
 
 ### 5.4 Diagrama de Estado
@@ -355,16 +353,19 @@ stateDiagram-v2
     Enviando --> Procesando: Datos recibidos
     
     state Procesando {
-        [*] --> ValidandoEmail
-        ValidandoEmail --> EmailDuplicado: Email existe
-        ValidandoEmail --> ValidandoEdad: Email único
-        ValidandoEdad --> EdadInvalida: Edad < 6
-        ValidandoEdad --> CreandoCuenta: Edad válida
+        [*] --> ValidandoEdad
+        ValidandoEdad --> EdadInvalida: Edad < 8
+        ValidandoEdad --> HasheandoPassword: Edad válida
+        HasheandoPassword --> VerificandoEmail
+        VerificandoEmail --> CreandoCuenta: Email nuevo
+        VerificandoEmail --> EnviandoAlerta: Email activo
+        VerificandoEmail --> ReenviandoVerif: Email pendiente
         CreandoCuenta --> EnviandoEmail
-        EnviandoEmail --> CuentaCreada
+        EnviandoEmail --> RespuestaUniforme
+        EnviandoAlerta --> RespuestaUniforme
+        ReenviandoVerif --> RespuestaUniforme
     }
 
-    EmailDuplicado --> Formulario: Mostrar error
     EdadInvalida --> Formulario: Mostrar error
     
     Procesando --> CuentaPendiente: Éxito
@@ -386,7 +387,6 @@ stateDiagram-v2
 
     style CuentaActiva fill:#4CAF50,color:#fff
     style CuentaPendiente fill:#FFC107,color:#000
-    style EmailDuplicado fill:#f44336,color:#fff
     style EdadInvalida fill:#f44336,color:#fff
 ```
 
@@ -411,8 +411,8 @@ flowchart TB
         S1[Cargar formulario]
         S2[Validar campos en tiempo real]
         S3{¿Todos válidos?}
-        S4[Verificar email único]
-        S5{¿Email disponible?}
+        S4[Verificar email en BD — anti-enumeración]
+        S5{¿Email nuevo?}
         S6[Hashear contraseña]
         S7[Generar token]
         S8[Crear registro BD]
@@ -468,10 +468,7 @@ flowchart TD
         D1 -->|No| D2{¿Formato de datos válido?}
         
         D2 -->|No| R2[Mostrar errores de formato]
-        D2 -->|Sí| D3{¿Email ya registrado?}
-        
-        D3 -->|Sí| R3[Ofrecer recuperación]
-        D3 -->|No| D4{¿Edad >= 6 años?}
+        D2 -->|Sí| D4{¿Edad >= 8 años?}
         
         D4 -->|No| R4[Rechazar por edad]
         D4 -->|Sí| D5{¿Contraseña segura?}
@@ -480,18 +477,26 @@ flowchart TD
         D5 -->|Sí| D6{¿Términos aceptados?}
         
         D6 -->|No| R6[Requerir aceptación]
-        D6 -->|Sí| R7[✅ Proceder con registro]
+        D6 -->|Sí| D7{¿Email en BD?}
+
+        D7 -->|No| R7[✅ Crear cuenta + verificación]
+        D7 -->|Sí, activa| R8[Enviar alerta al dueño]
+        D7 -->|Sí, pendiente| R9[Reenviar verificación]
     end
 
     subgraph RESULTADOS["📋 Resultados Posibles"]
         R1 --> OUT1([Login existente])
         R2 --> OUT2([Corregir formulario])
-        R3 --> OUT3([Recuperar cuenta])
         R4 --> OUT4([Registro rechazado])
         R5 --> OUT5([Mejorar contraseña])
         R6 --> OUT6([Aceptar términos])
-        R7 --> OUT7([Cuenta creada])
+        R7 --> OUT7([Revisa tu correo])
+        R8 --> OUT7
+        R9 --> OUT7
     end
+
+    Note right of OUT7: Anti-enumeración: los 3 caminos
+    Note right of OUT7: muestran la misma respuesta al usuario
 
     style R7 fill:#4CAF50,color:#fff
     style OUT7 fill:#4CAF50,color:#fff
@@ -637,14 +642,14 @@ flowchart TD
         C1[Enviar datos al servidor]
         C2[Validar todos los campos]
         C3{¿Validación OK?}
-        C4[Verificar email único en BD]
-        C5{¿Email disponible?}
+        C4[Verificar email en BD — anti-enumeración]
+        C5{¿Email nuevo?}
         C6[Verificar edad mínima]
-        C7{¿Edad >= 6?}
+        C7{¿Edad >= 8?}
     end
 
     subgraph PROCESAMIENTO["⚙️ Procesamiento"]
-        D1[Hashear contraseña con bcrypt]
+        D1[Hashear contraseña con Argon2id]
         D2[Generar UUID para jugador]
         D3[Generar token de verificación]
         D4[Calcular categoría de edad]
@@ -705,9 +710,9 @@ flowchart TD
 
 | ID | Precondición | Tipo | Verificación |
 |----|--------------|------|--------------|
-| PRE-USR-01 | Usuario no tiene cuenta previa | Obligatoria | Email único en BD |
+| PRE-USR-01 | Usuario accede al formulario de registro | Deseable | N/A (anti-enumeración: el sistema acepta registro con email existente y responde uniformemente) |
 | PRE-USR-02 | Usuario tiene email válido y accesible | Obligatoria | Formato RFC 5322 |
-| PRE-USR-03 | Usuario es mayor de 6 años | Obligatoria | Cálculo de edad |
+| PRE-USR-03 | Usuario es mayor de 8 años | Obligatoria | Cálculo de edad |
 | PRE-USR-04 | Usuario tiene acceso a navegador web | Deseable | N/A |
 | PRE-USR-05 | Usuario acepta términos y condiciones | Obligatoria | Checkbox marcado |
 
@@ -742,29 +747,31 @@ flowchart TD
 | 13 | Usuario | Click en "Registrarme" | - | - |
 | 14 | Sistema | - | Envía datos al servidor | POST /api/registro |
 | 15 | Sistema | - | Valida todos los campos | Validación servidor |
-| 16 | Sistema | - | Verifica email único | SELECT WHERE email |
-| 17 | Sistema | - | Hashea contraseña | bcrypt.hash() |
+| 16 | Sistema | - | Verifica email en BD (anti-enumeración: respuesta uniforme) | SELECT WHERE email |
+| 17 | Sistema | - | Hashea contraseña | argon2id.hash() |
 | 18 | Sistema | - | Genera token verificación | UUID v4 |
 | 19 | Sistema | - | Crea registro estado PENDIENTE | INSERT jugador |
 | 20 | Sistema | - | Envía email de verificación | SMTP send |
 | 21 | Sistema | - | Muestra mensaje de éxito | "Revisa tu email" |
 | 22 | Usuario | Revisa bandeja de entrada | - | - |
-| 23 | Usuario | Click en link de verificación | - | GET /verificar/{token} |
+| 23 | Usuario | Click en link de verificación | Página intermedia envía token via POST | POST /api/v1/auth/verify {token} |
 | 24 | Sistema | - | Valida token | SELECT WHERE token |
 | 25 | Sistema | - | Activa cuenta | UPDATE estado=ACTIVO |
 | 26 | Sistema | - | Redirige a login | Redirect /login |
 
 ### 9.2 Flujos Alternos
 
-#### FA-01: Email ya registrado
+#### FA-01: Email ya registrado — respuesta uniforme (anti-enumeración)
+
+> **Cambio de seguridad:** El sistema ya NO revela si un email está registrado. La respuesta es siempre "Revisa tu correo para verificar tu cuenta". Esto previene que un atacante pueda descubrir qué emails están registrados en la plataforma probando miles de direcciones.
 
 | Paso | Descripción | Origen |
 |------|-------------|--------|
 | FA-01.1 | Sistema detecta email existente en BD | Paso 16 |
-| FA-01.2 | Sistema muestra error "Email ya registrado" | - |
-| FA-01.3 | Sistema ofrece opción "¿Olvidaste tu contraseña?" | - |
-| FA-01.4 | Usuario puede cambiar email y continuar | Regresa a Paso 8 |
-| FA-01.5 | O usuario inicia recuperación de contraseña | Flujo separado |
+| FA-01.2 | Si cuenta activa: envía email de alerta al dueño ("alguien intentó registrarse con tu email") | - |
+| FA-01.3 | Si cuenta pendiente: reenvía email de verificación | - |
+| FA-01.4 | Sistema muestra MISMA respuesta que registro exitoso: "Revisa tu correo para verificar tu cuenta" | - |
+| FA-01.5 | No se crea cuenta nueva ni se revela información | - |
 
 #### FA-02: Validación de campo falla
 
@@ -776,12 +783,12 @@ flowchart TD
 | FA-02.4 | Usuario corrige el campo | - |
 | FA-02.5 | Sistema revalida en tiempo real | Regresa al paso actual |
 
-#### FA-03: Edad menor a 6 años
+#### FA-03: Edad menor a 8 años
 
 | Paso | Descripción | Origen |
 |------|-------------|--------|
-| FA-03.1 | Sistema calcula edad < 6 años | Paso 6 |
-| FA-03.2 | Sistema muestra error "Edad mínima 6 años" | - |
+| FA-03.1 | Sistema calcula edad < 8 años | Paso 6 |
+| FA-03.2 | Sistema muestra error "Edad mínima 8 años" | - |
 | FA-03.3 | Usuario no puede continuar hasta corregir | - |
 | FA-03.4 | Usuario corrige fecha de nacimiento | Regresa a Paso 6 |
 
@@ -886,7 +893,7 @@ flowchart TB
 
 | ID | Requerimiento | Implementación | Prioridad |
 |----|---------------|----------------|-----------|
-| RS-01 | Contraseña hasheada | bcrypt con cost factor 12 | Crítica |
+| RS-01 | Contraseña hasheada | Argon2id (19 MiB memoria, 2 iteraciones, 1 hilo) | Crítica |
 | RS-02 | Token único y aleatorio | UUID v4 | Crítica |
 | RS-03 | Rate limiting | Max 5 intentos/IP/hora | Alta |
 | RS-04 | Protección contra XSS | Sanitización de inputs | Alta |
@@ -988,29 +995,29 @@ flowchart TB
 ```mermaid
 flowchart TD
     subgraph VN["Validaciones de Negocio"]
-        VN1{Email único en BD}
-        VN2{Edad >= 6 años}
-        VN3{No registro previo pendiente}
+        VN2{Edad >= 8 años}
         VN4{IP no bloqueada}
+        VN5{¿Email en BD?}
     end
 
-    VN1 -->|Falla| E1[Error: Email ya registrado]
-    VN1 -->|OK| VN2
-    VN2 -->|Falla| E2[Error: Edad mínima 6 años]
-    VN2 -->|OK| VN3
-    VN3 -->|Falla| E3[Error: Verificación pendiente]
-    VN3 -->|OK| VN4
+    VN2 -->|Falla| E2[Error: Edad mínima 8 años]
+    VN2 -->|OK| VN4
     VN4 -->|Falla| E4[Error: Demasiados intentos]
-    VN4 -->|OK| S[✅ Validación exitosa]
+    VN4 -->|OK| VN5
+    VN5 -->|No| S[✅ Crear cuenta + verificación]
+    VN5 -->|Sí, activa| S2[Enviar alerta al dueño]
+    VN5 -->|Sí, pendiente| S3[Reenviar verificación]
+    S --> U[Respuesta uniforme: Revisa tu correo]
+    S2 --> U
+    S3 --> U
 
     style S fill:#4CAF50,color:#fff
 ```
 
 | ID | Validación | Query/Lógica | Mensaje |
 |----|------------|--------------|---------|
-| VN-01 | Email único | `SELECT COUNT(*) FROM jugadores WHERE email = ?` | "Este email ya está registrado" |
-| VN-02 | Edad mínima | `DATEDIFF(year, fecha_nacimiento, TODAY) >= 6` | "Debes tener al menos 6 años" |
-| VN-03 | Sin duplicado pendiente | `WHERE email = ? AND estado = 'PENDIENTE'` | "Ya tienes una verificación pendiente" |
+| VN-01 | Email en BD (anti-enumeración) | `SELECT * FROM jugadores WHERE email = ?` | Respuesta uniforme: "Revisa tu correo" (NO revela si existe) |
+| VN-02 | Edad mínima | `DATEDIFF(year, fecha_nacimiento, TODAY) >= 8` | "Debes tener al menos 8 años" |
 | VN-04 | Rate limit | `COUNT registros en última hora por IP < 5` | "Demasiados intentos, espera 1 hora" |
 
 ### 13.3 Validaciones de Seguridad
@@ -1059,17 +1066,20 @@ Feature: CU-001 Registro de Jugador
     And mi categoría de edad se calcula automáticamente como "ADULTO"
 ```
 
-#### CA-002: Rechazo por email duplicado
+#### CA-002: Email duplicado — respuesta uniforme (anti-enumeración)
+
+> **Cambio de seguridad:** El endpoint de registro nunca revela si un email ya existe. Esto previene enumeración de usuarios — un atacante no puede descubrir qué emails están registrados en la plataforma.
 
 ```gherkin
-  @validacion @email
-  Scenario: Rechazo cuando el email ya existe en el sistema
-    Given que existe un jugador con email "existente@example.com"
+  @validacion @email @anti-enumeracion
+  Scenario: Registro con email ya existente — respuesta uniforme
+    Given que existe un jugador activo con email "existente@example.com"
     When intento registrarme con los datos:
       | Campo | Valor                   |
       | email | existente@example.com   |
-    Then el sistema muestra el error "Este email ya está registrado"
-    And el sistema ofrece la opción "¿Olvidaste tu contraseña?"
+    Then el sistema muestra "Revisa tu correo para verificar tu cuenta"
+    And el sistema NO revela que el email ya está registrado
+    And el sistema envía un email de alerta al dueño de la cuenta
     And no se crea ningún registro nuevo en la base de datos
 ```
 
@@ -1077,11 +1087,11 @@ Feature: CU-001 Registro de Jugador
 
 ```gherkin
   @validacion @edad
-  Scenario: Rechazo por edad menor a 6 años
+  Scenario: Rechazo por edad menor a 8 años
     Given que accedo a la página de registro
     When ingreso fecha de nacimiento "2022-01-01"
-    Then el sistema calcula mi edad como menor a 6 años
-    And el sistema muestra el error "Debes tener al menos 6 años para registrarte"
+    Then el sistema calcula mi edad como menor a 8 años
+    And el sistema muestra el error "Debes tener al menos 8 años para registrarte"
     And el campo fecha se resalta en rojo
     And el botón "Registrarme" permanece deshabilitado
 ```
@@ -1193,7 +1203,7 @@ flowchart TB
 | **Verificación** | Proceso de confirmación de propiedad del email mediante token | Seguridad de cuenta |
 | **Token** | Cadena única y aleatoria (UUID) usada para verificación | Autenticación |
 | **Hash** | Función criptográfica unidireccional aplicada a contraseñas | Seguridad |
-| **bcrypt** | Algoritmo de hashing para contraseñas con salt incorporado | Implementación |
+| **Argon2id** | Algoritmo de hashing para contraseñas resistente a GPU/ASIC (OWASP 2024) | Implementación |
 | **PENDIENTE** | Estado inicial de cuenta antes de verificar email | Estado de cuenta |
 | **ACTIVO** | Estado de cuenta después de verificación exitosa | Estado de cuenta |
 | **Rate Limiting** | Límite de intentos por IP para prevenir abuso | Seguridad |
@@ -1215,7 +1225,7 @@ flowchart TB
 | ORM | Prisma | Type-safe queries |
 | Email | SendGrid / AWS SES | Deliverability |
 | Cache | Redis | Rate limiting, sesiones |
-| Hash | bcrypt | Estándar industria |
+| Hash | Argon2id | OWASP 2024 recomendado |
 
 ### 17.2 Consideraciones de Desarrollo
 
@@ -1238,10 +1248,12 @@ const registroSchema = z.object({
 
 | Método | Endpoint | Descripción |
 |--------|----------|-------------|
-| POST | `/api/v1/jugadores` | Crear nuevo jugador |
-| GET | `/api/v1/verificar/:token` | Verificar cuenta |
-| POST | `/api/v1/verificar/reenviar` | Reenviar email verificación |
+| POST | `/api/v1/auth/register` | Crear cuenta (respuesta uniforme anti-enumeración) |
+| POST | `/api/v1/auth/verify` | Verificar cuenta (token en body, no en URL) |
+| POST | `/api/v1/auth/resend-verification` | Reenviar email verificación |
 | GET | `/api/v1/jugadores/:id` | Obtener perfil (autenticado) |
+
+> **Nota:** La verificación usa POST en vez de GET para evitar filtración del token en logs de servidor, header Referer e historial del navegador. El link del email abre una página web intermedia que envía el token via POST al backend. Ver justificación completa en RF-001 §12.1.
 
 ### 17.4 Modelo de Datos
 
@@ -1278,7 +1290,7 @@ CREATE INDEX idx_jugadores_estado ON jugadores(estado);
 |---------|----------|---------------|-------------|
 | CU-001 | Implementa | RF-001 | Requerimiento funcional de registro |
 | CU-001 | Aplica | RN-001-01 | Email debe ser único |
-| CU-001 | Aplica | RN-001-02 | Edad mínima 6 años |
+| CU-001 | Aplica | RN-001-02 | Edad mínima 8 años |
 | CU-001 | Aplica | RN-001-03 | Verificación obligatoria |
 | CU-001 | Aplica | RN-001-04 | Una cuenta por jugador |
 | CU-001 | Usa | DG-003 | Entidad JUGADOR del modelo ER |
